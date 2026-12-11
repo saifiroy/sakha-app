@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>Sakha Live Location</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous" />
+  <style>
+    :root { color-scheme: light; --green:#145746; --cream:#fffbf4; --ink:#173d33; }
+    * { box-sizing:border-box; }
+    body { margin:0; font:16px system-ui,-apple-system,Segoe UI,sans-serif; background:var(--cream); color:var(--ink); }
+    header { background:var(--green); color:white; padding:18px 20px; }
+    header h1 { margin:0; font-size:1.3rem; }
+    header p { margin:6px 0 0; font-size:.9rem; opacity:.92; }
+    main { max-width:900px; margin:auto; padding:16px; }
+    .card { background:white; border:1px solid #e7e3d9; border-radius:16px; padding:16px; box-shadow:0 2px 12px #0000000a; }
+    #map { height:52vh; min-height:320px; width:100%; border-radius:14px; background:#e9eee7; margin-top:12px; }
+    #status { font-weight:750; }
+    #detail { line-height:1.5; color:#4b625a; font-size:.95rem; overflow-wrap:anywhere; }
+    #metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-top:12px; }
+    .metric { background:#f4f8f5; border:1px solid #d9e7dd; border-radius:12px; padding:12px; min-width:0; }
+    .metric span { display:block; font-size:.82rem; color:#52665c; }
+    .metric strong { display:block; margin-top:4px; font-size:1.15rem; color:#173d33; overflow-wrap:anywhere; }
+    a.button { display:inline-block; border-radius:12px; padding:11px 14px; background:var(--green); color:white; text-decoration:none; font-weight:700; margin:10px 0 0; }
+    .notice { font-size:.83rem; color:#5e6c66; line-height:1.4; margin-top:14px; }
+    .hidden { display:none !important; }
+    @media (max-width:480px) { main { padding:10px; } .card { padding:12px; } #map { min-height:280px; } }
+  </style>
+</head>
+<body>
+  <header><h1>SAKHA Â· Live Location</h1><p>Shared by the person travelling</p></header>
+  <main>
+    <section class="card">
+      <div id="status">Starting live-location viewerâ€¦</div>
+      <div id="detail">This page shows only the location explicitly shared through a Sakha link.</div>
+      <div id="metrics" class="hidden">
+        <div class="metric"><span>Distance remaining</span><strong id="distanceValue">Waiting for routeâ€¦</strong></div>
+        <div class="metric"><span>Estimated driving time</span><strong id="etaValue">Waiting for routeâ€¦</strong></div>
+      </div>
+      <a id="maps" class="button hidden" target="_blank" rel="noopener noreferrer">Open current location in Google Maps</a>
+      <div id="map"></div>
+      <p class="notice">Route and time are estimates from a public routing service, not Google live traffic or turn-by-turn navigation. Location may be delayed if GPS, internet, permission, battery, or the app is restricted. Anyone who has this private link may view the shared location while active. This is not an emergency response service.</p>
+    </section>
+  </main>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous"></script>
+  <script type="module">
+    const firebaseConfig = {
+      apiKey: "AIzaSydxX2s22FenCLSxfYc6YLGPOVKKJ2CNk0c",
+      authDomain: "sakha-171fe.firebaseapp.com",
+      projectId: "sakha-171fe",
+      messagingSenderId: "770930580957",
+      appId: "1:770930580957:web:4bc5277e9f68f9c1b6aa34"
+    };
+    const statusEl = document.getElementById('status');
+    const detailEl = document.getElementById('detail');
+    const mapsEl = document.getElementById('maps');
+    const metricsEl = document.getElementById('metrics');
+    const distanceEl = document.getElementById('distanceValue');
+    const etaEl = document.getElementById('etaValue');
+    const mapEl = document.getElementById('map');
+    const token = new URLSearchParams(location.search).get('token');
+    let map = null, currentMarker = null, destinationMarker = null, routeLine = null;
+    let lastRouteSignature = '', hasInitialView = false, liveListener = null;
+
+    function showFailure(title, detail) {
+      statusEl.textContent = title;
+      detailEl.textContent = detail || '';
+      mapsEl.classList.add('hidden');
+      metricsEl.classList.add('hidden');
+      if (liveListener) { try { liveListener(); } catch (_) {} liveListener = null; }
+      if (map) { map.remove(); map = null; }
+      mapEl.classList.add('hidden');
+    }
+    function formatDistance(metres) {
+      if (typeof metres !== 'number' || !Number.isFinite(metres) || metres < 0) return 'Route unavailable';
+      if (metres >= 1000) return `${(metres / 1000).toFixed(1)} km`;
+      return `${Math.round(metres)} m`;
+    }
+    function formatDuration(seconds) {
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return 'Route unavailable';
+      const minutes = Math.max(0, Math.round(seconds / 60));
+      if (minutes < 60) return `about ${minutes} min`;
+      return `about ${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+    }
+    function isNumber(value) { return typeof value === 'number' && Number.isFinite(value); }
+    function nearSame(a, b) { return Math.abs(a[0] - b[0]) < 0.00001 && Math.abs(a[1] - b[1]) < 0.00001; }
+    function remainingRouteCoords(routePoints, current, destination) {
+      const coords = (Array.isArray(routePoints) ? routePoints : [])
+        .filter(p => p && isNumber(p.lat) && isNumber(p.lng))
+        .map(p => [p.lat, p.lng]);
+      if (coords.length < 2) return [];
+      let nearestIndex = 0, best = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < coords.length; i++) {
+        const dy = coords[i][0] - current[0], dx = coords[i][1] - current[1];
+        const distance = dy * dy + dx * dx;
+        if (distance < best) { best = distance; nearestIndex = i; }
+      }
+      const remaining = [current, ...coords.slice(Math.min(nearestIndex + 1, coords.length - 1))];
+      if (destination && !nearSame(remaining[remaining.length - 1], destination)) remaining.push(destination);
+      return remaining.length >= 2 ? remaining : [];
+    }
+
+    async function start() {
+      if (!token || !/^[a-f0-9]{64}$/.test(token)) {
+        showFailure('This live-sharing link is invalid.', 'Open the complete link generated by an active Sakha journey. Opening live.html by itself has no journey token.');
+        return;
+      }
+      if (Object.values(firebaseConfig).some(v => typeof v !== 'string' || !v || v.startsWith('REPLACE_'))) {
+        showFailure('Live viewer setup is incomplete.', 'The app owner must finish the Firebase Web app configuration and deploy Hosting.');
+        return;
+      }
+      if (!window.L) {
+        showFailure('Map library could not load.', 'Check the internet connection and reload this page.');
+        return;
+      }
+      try {
+        const appModule = await import('https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js');
+        const firestoreModule = await import('https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js');
+        const app = appModule.initializeApp(firebaseConfig);
+        const db = firestoreModule.getFirestore(app);
+        const shareRef = firestoreModule.doc(db, 'liveShares', token);
+        map = window.L.map('map').setView([20.5937, 78.9629], 5);
+        window.L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
+        }).addTo(map);
+
+        liveListener = firestoreModule.onSnapshot(shareRef, snapshot => {
+          if (!snapshot.exists()) {
+            showFailure('Live share not found or no longer readable.', 'The link may be invalid, expired, or the traveller may have stopped sharing. Ask them to start a new share.');
+            return;
+          }
+          const data = snapshot.data();
+          const expiresAt = data.expiresAt && typeof data.expiresAt.toDate === 'function' ? data.expiresAt.toDate() : null;
+          if ((expiresAt && expiresAt <= new Date()) || data.active !== true) {
+            statusEl.textContent = expiresAt && expiresAt <= new Date() ? 'This live link has expired.' : 'Live sharing has ended.';
+            detailEl.textContent = 'The traveller stopped sharing or the link expired. Ask for a new link if sharing is needed.';
+            metricsEl.classList.add('hidden');
+            mapsEl.classList.add('hidden');
+            if (currentMarker) { map.removeLayer(currentMarker); currentMarker = null; }
+            if (destinationMarker) { map.removeLayer(destinationMarker); destinationMarker = null; }
+            if (routeLine) { map.removeLayer(routeLine); routeLine = null; }
+            return;
+          }
+          if (!isNumber(data.lat) || !isNumber(data.lng)) {
+            statusEl.textContent = 'Waiting for the first GPS updateâ€¦';
+            detailEl.textContent = 'The traveller has started sharing, but no valid location has arrived yet.';
+            return;
+          }
+          const current = [data.lat, data.lng];
+          const destination = isNumber(data.destinationLatitude) && isNumber(data.destinationLongitude)
+            ? [data.destinationLatitude, data.destinationLongitude] : null;
+          const accuracy = isNumber(data.accuracyMeters) ? `GPS accuracy about ${Math.round(data.accuracyMeters)} m. ` : '';
+          let updatedText = 'Waiting for update time.';
+          if (data.updatedAt && typeof data.updatedAt.toDate === 'function') {
+            const seconds = Math.max(0, Math.round((Date.now() - data.updatedAt.toDate().getTime()) / 1000));
+            updatedText = seconds < 90 ? `Updated ${seconds} seconds ago.` : `Last update ${Math.round(seconds / 60)} minutes ago; location may be stale.`;
+          }
+          statusEl.textContent = data.destinationName && data.destinationName !== 'SOS incident'
+            ? `Live location Â· destination: ${data.destinationName}` : 'Live location is updating';
+          detailEl.textContent = `${accuracy}${updatedText}${expiresAt ? ` Link expires ${expiresAt.toLocaleString()}.` : ''}`;
+          metricsEl.classList.remove('hidden');
+          distanceEl.textContent = formatDistance(isNumber(data.remainingDistanceMeters) ? data.remainingDistanceMeters : data.routeDistanceMeters);
+          etaEl.textContent = formatDuration(isNumber(data.remainingDurationSeconds) ? data.remainingDurationSeconds : data.routeDurationSeconds);
+
+          if (!currentMarker) currentMarker = window.L.marker(current).addTo(map).bindPopup('Current shared location');
+          else currentMarker.setLatLng(current);
+          if (destination) {
+            if (!destinationMarker) destinationMarker = window.L.marker(destination).addTo(map).bindPopup('Chosen destination');
+            else destinationMarker.setLatLng(destination);
+            const coords = remainingRouteCoords(data.routePoints, current, destination);
+            const signature = JSON.stringify(data.routePoints || []);
+            if (coords.length >= 2) {
+              if (!routeLine) routeLine = window.L.polyline(coords, {color:'#1976d2', weight:5, opacity:0.9}).addTo(map);
+              else routeLine.setLatLngs(coords);
+              if (signature !== lastRouteSignature || !hasInitialView) {
+                map.fitBounds(routeLine.getBounds().extend(current).pad(0.12), {maxZoom: 15});
+                lastRouteSignature = signature;
+                hasInitialView = true;
+              }
+            } else {
+              if (routeLine) { map.removeLayer(routeLine); routeLine = null; }
+              statusEl.textContent = `Live location Â· destination: ${data.destinationName || 'selected'}`;
+              detailEl.textContent += ' Road route geometry is not available yet; distance/time may be unavailable.';
+              const directLine = [current, destination];
+              if (!routeLine) routeLine = window.L.polyline(directLine, {color:'#1976d2', weight:3, opacity:0.6, dashArray:'6 8'}).addTo(map);
+              else routeLine.setLatLngs(directLine);
+              if (!hasInitialView) { map.fitBounds(window.L.latLngBounds(current, destination).pad(0.15), {maxZoom: 15}); hasInitialView = true; }
+            }
+          } else {
+            if (destinationMarker) { map.removeLayer(destinationMarker); destinationMarker = null; }
+            if (routeLine) { map.removeLayer(routeLine); routeLine = null; }
+            if (!hasInitialView) { map.setView(current, 16); hasInitialView = true; }
+          }
+          mapsEl.href = `https://maps.google.com/?q=${encodeURIComponent(data.lat)},${encodeURIComponent(data.lng)}`;
+          mapsEl.classList.remove('hidden');
+          setTimeout(() => { if (map) map.invalidateSize(); }, 100);
+        }, error => {
+          console.error(error);
+          showFailure('Could not read this live share.', 'Check whether Firestore rules are published, this link is still active, and the app has internet access.');
+        });
+      } catch (error) {
+        console.error(error);
+        showFailure('Could not start the live viewer.', `The map or Firebase library could not load. Check internet access and reload. (${error && error.message ? error.message : 'Unknown error'})`);
+      }
+    }
+    start();
+  </script>
+</body>
+</html>
